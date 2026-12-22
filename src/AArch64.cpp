@@ -168,14 +168,11 @@ AETHER_VM_ENTRY() {
 void call_host(void *gpr, void *simd, uint64_t addr, const void *stack_args) {
   AETHER_ASM(
       // save the host callee-saved registers used below
-      "sub sp, sp, #0x30\n"
-      "stp x19, x20, [sp]\n"
-      "str x21, [sp, #0x10]\n"
-      "stp fp, lr, [sp, #0x20]\n"
-      "add fp, sp, #0x20\n"
+      "stp x19, x20, [sp, #-0x20]!\n"
+      "stp fp, lr, [sp, #0x10]\n"
+      "add fp, sp, #0x10\n"
       "mov x19, x0\n"
       "mov x20, x1\n"
-      "mov x21, sp\n" // host stack
       "mov x16, x2\n"
       // Copy the guest stack arguments onto the native stack.
       "sub sp, sp, #0x400\n"
@@ -209,10 +206,9 @@ void call_host(void *gpr, void *simd, uint64_t addr, const void *stack_args) {
       "str x0, [x19]\n"
       "str x1, [x19, #0x10]\n"
       // restore the host context
-      "ldp fp, lr, [sp, #0x20]\n"
-      "ldr x21, [sp, #0x10]\n"
-      "ldp x19, x20, [sp]\n"
-      "add sp, sp, #0x30\n"
+      "add sp, sp, #0x400\n"
+      "ldp fp, lr, [sp, #0x10]\n"
+      "ldp x19, x20, [sp], #0x20\n"
       "ret");
 }
 

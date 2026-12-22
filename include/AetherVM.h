@@ -70,7 +70,9 @@ public:
   // Make an executable function pointer from a virtual guest target, in cases
   // like: 1.the target of relocation is directly called by host system; 2.the
   // callback passes to host runtime; 3.you want to directly convert to a known
-  // prototype and call without manually setting register contexts;
+  // prototype and call without manually setting register contexts.
+  // A stub is bound to this engine and expires on unload. Stop scheduling
+  // callbacks before guest main returns; unload waits for calls in progress.
   const void *makeExecutable(addr_t target);
 
   // Get the readonly pointer of a specified register belonging to the calling

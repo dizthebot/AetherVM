@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -26,8 +27,6 @@
 #endif
 
 namespace aether {
-
-InterpMetaData mdInterp;
 
 namespace {
 
@@ -301,17 +300,6 @@ inline uint64_t CallHost(uint64_t addr) {
 #endif
 }
 
-inline uint64_t FindWrapperTarget(uint64_t stub, size_t stub_offset) {
-  if (!CPU.runtime)
-    abort();
-
-  auto stubptr = reinterpret_cast<const uint8_t *>(stub - stub_offset);
-  auto found = CPU.runtime->stubTargets.find(stubptr);
-  if (found == CPU.runtime->stubTargets.end())
-    abort();
-  return found->second;
-}
-
 inline void StoreRegisterRaw(void *state, size_t offset, const void *value,
                              size_t size) {
   std::memcpy(static_cast<uint8_t *>(state) + offset, value, size);
@@ -321,18 +309,6 @@ inline void LoadRegisterRaw(const void *state, size_t offset, void *value,
                             size_t size) {
   std::memcpy(value, static_cast<const uint8_t *>(state) + offset, size);
 }
-
-struct WrapperRuntimeState {
-  RegisterValue pc = CPU.pc;
-  RegisterValue rvalue = CPU.rvalue;
-  uintptr_t retaddr = CPU.retaddr;
-
-  ~WrapperRuntimeState() {
-    CPU.pc = pc;
-    CPU.rvalue = rvalue;
-    CPU.retaddr = retaddr;
-  }
-};
 
 } // namespace
 
@@ -352,9 +328,6 @@ RuntimeMetaData::RuntimeMetaData(std::string_view path,
 
   nexticache.resize(metadata->num_instruction);
   for (size_t i = 0; i < nexticache.size(); ++i) {
-    // Initialize the next instruction cache with sequential indices
-    nexticache[i] = i + 1;
-
     auto handler = metadata->handler(&insns[i]);
     switch (handler->type) {
     case OpcodeHandler<uint32_t>::OHT_MCInst: {
@@ -388,20 +361,11 @@ RuntimeMetaData::RuntimeMetaData(std::string_view path,
       break;
     }
   }
-  for (auto ptr = metadata->wraprvas(),
-            end = metadata->wraprvas() + metadata->num_wraprvas;
-       ptr < end; ++ptr) {
-    auto va = rtbase + *ptr;
-    wrapfns.insert({va, (uint64_t)CPU.runtime->makeExecutable(va)});
-  }
   if (CPU.runtime->eventConf.debug)
     log_print(Runtime, "Loaded {}: 0x{:x} - 0x{:x}", path, rtbase, rtend);
 }
 
 RuntimeMetaData::~RuntimeMetaData() {
-  if (path.empty())
-    return;
-
   // Unmap the metadata file
   unmap_file(reinterpret_cast<uintptr_t>(metadata), mdsize);
 }
@@ -410,7 +374,9 @@ const IMetaData::InsnMeta *RuntimeMetaData::find(uint64_t addr) const {
   IMetaData::InsnMeta key;
   key.rva = (uint32_t)(addr - rtbase);
   auto found = binary_search(insns, metadata->num_instruction, key);
-  return found->rva == key.rva ? found : nullptr;
+  return found != insns + metadata->num_instruction && found->rva == key.rva
+             ? found
+             : nullptr;
 }
 
 std::string InterpMetaData::add(std::string_view path, uint64_t rtbase,
@@ -420,11 +386,26 @@ std::string InterpMetaData::add(std::string_view path, uint64_t rtbase,
   if (!fs::exists(aevm))
     return std::format("{} does not exist", aevm);
 
-  runtimes.emplace_back(path, aevm, rtbase, rtend);
-
-  // Sort the runtimes vector in place by their base address (rtbase)
-  std::sort(runtimes.begin(), runtimes.end());
+  runtimes.try_emplace(rtbase, path, aevm, rtbase, rtend);
   return "";
+}
+
+bool InterpMetaData::registerWrappers(WrapperStubs &wrappers) {
+  if (runtimes.empty())
+    return false;
+  for (auto &[base, rt] : runtimes) {
+    auto metadata = rt.metadata;
+    for (uint32_t i = 0; i < metadata->num_wraprvas; ++i) {
+      auto entry = base + metadata->wraprvas()[i];
+      auto stub = wrappers.get(entry);
+      if (!stub) {
+        log_print(Runtime, "No wrapper stubs available for {}", rt.path);
+        return false;
+      }
+      rt.wrapfns.emplace(entry, reinterpret_cast<uintptr_t>(stub));
+    }
+  }
+  return true;
 }
 
 void InterpMetaData::reset() { runtimes.clear(); }
@@ -460,16 +441,15 @@ void InterpMetaData::executeWrapper(uint64_t entry, uintptr_t origsp) {
 
 const RuntimeMetaData *
 InterpMetaData::find(uint64_t addr, const IMetaData::InsnMeta **insn) const {
-  RuntimeMetaData key;
-  key.rtbase = addr;
-  auto rtfound = binary_search(runtimes.data(), runtimes.size(), key);
-  if (rtfound == runtimes.data() + runtimes.size())
-    rtfound = &runtimes.back();
-  if (addr > rtfound->rtend)
+  auto it = runtimes.upper_bound(addr);
+  if (it == runtimes.begin())
+    return nullptr;
+  auto &rt = std::prev(it)->second;
+  if (!rt.contain(addr))
     return nullptr;
   if (insn)
-    *insn = rtfound->find(addr);
-  return rtfound;
+    *insn = rt.find(addr);
+  return &rt;
 }
 
 int InterpMetaData::main(uint64_t entry, int argc, const char *argv[]) {
@@ -653,8 +633,8 @@ void InterpMetaData::vmEntry(const RuntimeMetaData *rt,
   auto mdinsns = metadata->insns();
   auto operands = metadata->operands();
   auto expressions = metadata->expressions();
-  auto rtstart = runtimes.begin()->rtbase;
-  auto rtend = runtimes.rbegin()->rtend;
+  auto rtstart = runtimes.begin()->first;
+  auto rtend = runtimes.rbegin()->second.rtend;
   while (pcptr[0] != (uint64_t)this) {
     // debug helper
     if (dbgctx)
@@ -696,55 +676,52 @@ void InterpMetaData::vmEntry(const RuntimeMetaData *rt,
     auto pc = CPU.pcptr[0];
     while (true) {
       if (rt->contain(pc)) {
-        // The current PC is within the same rt binary
-        if (rt->rtbase + insn[1].rva == pc) {
-          // sequencial instruction, advance to the next one
+        const auto index = insn - mdinsns;
+        if (index + 1 < metadata->num_instruction &&
+            rt->rtbase + insn[1].rva == pc) {
           insn++;
         } else {
-          // non-sequential instruction, likely a branch or jump
-          // update the next instruction from the cached index
-          insn = mdinsns + rt->nexticache[insn - mdinsns];
+          // Threads share this branch hint. The metadata is immutable and
+          // each thread checks the predicted target against its own PC.
+          std::atomic_ref<uint32_t> next(rt->nexticache[index]);
+          insn = mdinsns + next.load(std::memory_order_relaxed);
           if (rt->rtbase + insn->rva != pc) {
-            // find the instruction corresponding to the current PC
             insn = rt->find(pc);
-            assert(
-                insn &&
-                "Failed to find instruction corresponding to the current PC");
-            // update the next instruction cache with the newly found
-            // instruction
-            const_cast<RuntimeMetaData *>(rt)->nexticache[insn - mdinsns] =
-                insn - mdinsns;
+            assert(insn && "Failed to find instruction for the current PC");
+            next.store(insn - mdinsns, std::memory_order_relaxed);
           }
         }
         break;
-      } else if (pc >= rtstart && pc < rtend) {
-        // The current PC is within some other rt binary
-        rt = find(pc, &insn);
-        assert(rt && insn &&
-               "Failed to find runtime and instruction for the current PC");
-        // update the instruction and metadata pointers for the new runtime
-        metadata = rt->metadata;
-        mdinsns = metadata->insns();
-        operands = metadata->operands();
-        expressions = metadata->expressions();
-        break;
-      } else if (pc == (uint64_t)this) {
-        // Finished executing the current function
-        return;
-      } else {
-        // Calling system function
-        CPU.pcptr[0] = pc = callHost(rt, pc);
-        continue;
       }
+      if (pc == (uint64_t)this)
+        return;
+      if (pc >= rtstart && pc < rtend) {
+        if (auto other = find(pc, &insn)) {
+          if (!insn)
+            abort();
+          rt = other;
+          metadata = rt->metadata;
+          mdinsns = metadata->insns();
+          operands = metadata->operands();
+          expressions = metadata->expressions();
+          break;
+        }
+      }
+      // Host functions can also lie in gaps between guest modules.
+      CPU.pcptr[0] = pc = callHost(rt, pc);
     }
   }
 }
 
 extern "C" void wrapper_enter_aarch64(uint64_t *gprs, uint64_t *simd,
                                       uint64_t origsp, uint64_t stub) {
-  const auto entry = FindWrapperTarget(stub, 0);
-  const auto saved_state = CPU.aarch64;
-  WrapperRuntimeState saved_runtime;
+  WrapperCall call(stub);
+  if (!call) {
+    gprs[0] = gprs[1] = 0;
+    std::memset(simd, 0, 4 * sizeof(RegisterValueSIMD));
+    return;
+  }
+  ScopedCPUContext context(call.owner());
 
   for (size_t i = 0; i < 8; ++i) {
     const auto reg = static_cast<Register>(static_cast<int>(Register::X0) + i);
@@ -756,8 +733,8 @@ extern "C" void wrapper_enter_aarch64(uint64_t *gprs, uint64_t *simd,
                      sizeof(RegisterValueSIMD));
   }
 
-  CPU.pcptr[0] = entry;
-  mdInterp.executeWrapper(entry, origsp);
+  CPU.pcptr[0] = call.entry();
+  call.owner().interpreter.executeWrapper(call.entry(), origsp);
 
   gprs[0] = CPU.getRegisterAArch64(Register::X0)->u8;
   gprs[1] = CPU.getRegisterAArch64(Register::X1)->u8;
@@ -766,15 +743,21 @@ extern "C" void wrapper_enter_aarch64(uint64_t *gprs, uint64_t *simd,
     LoadRegisterRaw(&CPU.aarch64, aarch64::offset_reg(reg), &simd[2 * i],
                     sizeof(RegisterValueSIMD));
   }
-
-  CPU.aarch64 = saved_state;
 }
 
 extern "C" void wrapper_enter_x86_64(uint64_t *gprs, uint64_t *simd,
                                      uint64_t origsp, uint64_t stub) {
-  const auto entry = FindWrapperTarget(stub, 7);
-  const auto saved_state = CPU.x86;
-  WrapperRuntimeState saved_runtime;
+  WrapperCall call(stub - 7); // RIP after the stub's lea instruction
+  if (!call) {
+#if AETHER_OS_WINDOWS
+    gprs[4] = 0;
+#else
+    gprs[6] = gprs[7] = 0;
+#endif
+    std::memset(simd, 0, 2 * sizeof(RegisterValueSIMD));
+    return;
+  }
+  ScopedCPUContext context(call.owner());
 
 #if AETHER_OS_WINDOWS
   constexpr Register arg_regs[] = {Register::RCX, Register::RDX, Register::R8,
@@ -802,8 +785,8 @@ extern "C" void wrapper_enter_x86_64(uint64_t *gprs, uint64_t *simd,
                      sizeof(RegisterValueSIMD));
   }
 
-  CPU.pcptr[0] = entry;
-  mdInterp.executeWrapper(entry, origsp);
+  CPU.pcptr[0] = call.entry();
+  call.owner().interpreter.executeWrapper(call.entry(), origsp);
 
 #if AETHER_OS_WINDOWS
   gprs[4] = CPU.getRegisterX86(Register::RAX)->u8;
@@ -817,8 +800,6 @@ extern "C" void wrapper_enter_x86_64(uint64_t *gprs, uint64_t *simd,
     LoadRegisterRaw(&CPU.x86, x86::offset_reg(reg), &simd[2 * i],
                     sizeof(RegisterValueSIMD));
   }
-
-  CPU.x86 = saved_state;
 }
 
 } // namespace aether

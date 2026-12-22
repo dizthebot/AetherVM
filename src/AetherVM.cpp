@@ -15,6 +15,8 @@
 #include "Orchestrator.h"
 #include "PreEncoder.h"
 
+#include <llvm/ADT/ScopeExit.h>
+
 namespace aether {
 
 // shortcuts for engine implementation stub
@@ -43,7 +45,7 @@ BinaryEngine::BinaryEngine(const Binary *bin, EventConfig eventcfg)
                                               eventcfg, this);
 }
 
-BinaryEngine::~BinaryEngine() {}
+BinaryEngine::~BinaryEngine() { engine->wrappers.close(); }
 
 size_t BinaryEngine::prefetch(std::span<const uint8_t> opcodes) {
   if (!m_machine)
@@ -316,6 +318,7 @@ void BinaryEngine::orchBinary(const Binary *bin, addr_t addend) {
       liftOpcodes(bin, addr, {sectbuff, sect.size});
   }
 
+  engine->orchestrated = true;
   Orchestrator::inst()->encode(bin, addend, engine->eventConf);
 }
 
@@ -336,28 +339,32 @@ addr_t BinaryEngine::recursiveLoad(const OnLoadedModule &on_loaded_module) {
   return 0;
 }
 
-void BinaryEngine::Unload() { mdInterp.reset(); }
+void BinaryEngine::Unload() { engine->interpreter.reset(); }
 
 int BinaryEngine::runMain(int argc, const char *argv[],
                           std::string_view cacheroot) {
-  // set the cache root for the chained interpreter to load and map the aevm
-  // metadata
-  mdInterp.cacheRoot = cacheroot;
+  if (engine->running.test_and_set())
+    return -1;
+  llvm::scope_exit finished([this] { engine->running.clear(); });
+  ScopedCPUContext context(*engine);
+  llvm::scope_exit cleanup([this] {
+    // A derived Unload may unmap guest code before calling the base method.
+    engine->wrappers.close();
+    Unload();
+  });
 
-  // load and map the main binary and its dependencies into memory
+  auto &interp = engine->interpreter;
+  interp.cacheRoot = cacheroot;
   auto mainva =
-      recursiveLoad([](std::string_view path, addr_t base, addr_t end) {
-        return mdInterp.add(path, base, end);
+      recursiveLoad([&interp](std::string_view path, addr_t base, addr_t end) {
+        return interp.add(path, base, end);
       });
-  if (!mainva)
+  if (!mainva || !interp.registerWrappers(engine->wrappers))
     return -1;
 
-  // execute the main function of the binary through the chained interpreter
-  auto result = mdInterp.main(mainva, argc, argv);
-
-  // unload the binary and its dependencies from memory
-  Unload();
-  return result;
+  // Publish the stubs only after the interpreter metadata is complete.
+  engine->wrappers.enable();
+  return interp.main(mainva, argc, argv);
 }
 
 } // namespace aether

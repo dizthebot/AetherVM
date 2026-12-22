@@ -19,7 +19,7 @@
 namespace aether {
 
 struct RuntimeMetaData {
-  std::string_view path; // path to the original binary
+  std::string path; // path to the original binary
 
   const IMetaData *metadata; // pointer to the read-only mapped metadata
   size_t mdsize;             // size of the metadata binary
@@ -36,7 +36,7 @@ struct RuntimeMetaData {
   std::vector<OpcodeHandler<uint32_t>> prebuiltinsts;
 
   // the next instruction index cache for each instruction
-  std::vector<uint32_t> nexticache;
+  mutable std::vector<uint32_t> nexticache;
 
   uint64_t rtbase, rtend; // runtime memory range of the original binary
   uint64_t rttextend;     // the end of the text segment in the runtime memory
@@ -45,17 +45,13 @@ struct RuntimeMetaData {
   // <vm, wrapped host>
   std::map<uint64_t, uint64_t> wrapfns;
 
-  RuntimeMetaData() {}
+  RuntimeMetaData(const RuntimeMetaData &) = delete;
+  RuntimeMetaData &operator=(const RuntimeMetaData &) = delete;
   RuntimeMetaData(std::string_view path, std::string_view aevmpath,
                   uint64_t rtbase, uint64_t rtend);
   ~RuntimeMetaData();
 
   const IMetaData::InsnMeta *find(uint64_t addr) const;
-
-  auto operator<=>(const RuntimeMetaData &other) const {
-    // Compare runtime metadata based on base addresses for ordering
-    return rtbase <=> other.rtbase;
-  }
 
   bool contain(uint64_t addr) const { return addr >= rtbase && addr < rtend; }
   bool containText(uint64_t addr) const {
@@ -64,10 +60,12 @@ struct RuntimeMetaData {
 };
 
 struct InterpMetaData {
-  std::vector<RuntimeMetaData> runtimes; // list of runtime metadata
-  std::string_view cacheRoot;            // path to the cache root directory
+  // Keep each mapping at a stable address as new modules are registered.
+  std::map<uint64_t, RuntimeMetaData> runtimes;
+  std::string_view cacheRoot;
 
   std::string add(std::string_view path, uint64_t rtbase, uint64_t rtend);
+  bool registerWrappers(class WrapperStubs &wrappers);
   void reset();
 
   const RuntimeMetaData *find(uint64_t addr,
@@ -83,7 +81,5 @@ private:
                     const IMetaData::Expression *expressions);
   uint64_t callHost(const RuntimeMetaData *rt, uint64_t pc);
 };
-
-extern InterpMetaData mdInterp;
 
 } // namespace aether

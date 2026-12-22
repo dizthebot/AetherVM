@@ -5,7 +5,6 @@
 
 #include "BinaryEngine.h"
 #include "Orchestrator.h"
-#include "WrapperStub.h"
 
 #include <Platform.h>
 #include <Utils.h>
@@ -58,8 +57,10 @@ BinaryEngineImpl::BinaryEngineImpl(ArchType type, FileType os, EventConfig cfg,
 }
 
 BinaryEngineImpl::~BinaryEngineImpl() {
-  CPU.freeContext();
-  Orchestrator::inst()->clear();
+  if (CPU.runtime == this)
+    CPU.freeContext();
+  if (orchestrated)
+    Orchestrator::inst()->clear();
 }
 
 static void *retaddr_aarch64() {
@@ -121,24 +122,7 @@ void BinaryEngineImpl::startDebugger(ArchType type) {
 }
 
 const void *BinaryEngineImpl::makeExecutable(addr_t target) {
-  if (stubCount >= kMaxStubs)
-    return nullptr;
-
-  auto found = stubMap.find(target);
-  if (found == stubMap.end()) {
-    /*
-    arm64:  adr/b
-    x86_64: lea/jmp
-    see WrapperStub.cpp for implementation details.
-    */
-    auto stubsize =
-        remillArch->arch_name == remill::kArchAArch64LittleEndian ? 8 : 12;
-    auto stubptr = (const uint8_t *)&wrapper_entry_stub + stubCount * stubsize;
-    found = stubMap.insert({target, stubptr}).first;
-    stubTargets.emplace(stubptr, target);
-    stubCount++;
-  }
-  return found->second;
+  return wrappers.get(target);
 }
 
 } // namespace aether

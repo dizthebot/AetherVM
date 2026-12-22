@@ -31,9 +31,9 @@ struct CPUState {
     x86::State x86;
   };
   // the pc value for debugger and getRegister(PC) within the binary file
-  RegisterValue pc;
+  RegisterValue pc{};
   // the temporary register value for memory read event
-  RegisterValue rvalue;
+  RegisterValue rvalue{};
   // when vm pc reaches retaddr, it means the emulation has finished
   // successfully
   uintptr_t retaddr = 0;
@@ -62,5 +62,18 @@ struct CPUState {
 
 // execution state for each thread
 extern thread_local CPUState CPU;
+
+// A host thread can be new, reenter the same engine, or call another engine.
+// Preserve the suspended context, including its guest stack and PC pointer.
+class ScopedCPUContext {
+public:
+  explicit ScopedCPUContext(BinaryEngineImpl &owner);
+  ~ScopedCPUContext();
+  ScopedCPUContext(const ScopedCPUContext &) = delete;
+  ScopedCPUContext &operator=(const ScopedCPUContext &) = delete;
+
+private:
+  CPUState saved;
+};
 
 } // namespace aether

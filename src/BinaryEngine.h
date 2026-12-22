@@ -6,17 +6,19 @@
 #pragma once
 
 #include "CPUState.h"
+#include "InterpMetaData.h"
 #include "Lifter.h"
 #include "Memory.h"
 #include "OpcodeEngine.h"
+#include "WrapperStub.h"
 
 #include <AetherArch.h>
 #include <Debugger.h>
 #include <Disassembler.h>
 #include <Event.h>
 
+#include <atomic>
 #include <mutex>
-#include <unordered_map>
 
 namespace aether {
 
@@ -25,6 +27,7 @@ struct BinaryEngineImpl {
   ArchType arch;
   FileType osFile;
   GuestMemory guestMemory;
+  bool orchestrated = false;
 
   std::mutex mutex;
   std::vector<EventCallback> eventCallbacks;
@@ -37,13 +40,9 @@ struct BinaryEngineImpl {
   OpcodeEngine opcodeEmu;
   Disassembler diser;
 
-  // Maximum number of stubs that can be generated, see
-  // tools/wrapper_entry_generator.cc for details.
-  constexpr static int kMaxStubs = 100000;
-  int stubCount = 0;
-  std::map<uint64_t, const uint8_t *> stubMap; // vm address -> stub pointer
-  std::unordered_map<const uint8_t *, uint64_t>
-      stubTargets; // stub -> vm address
+  InterpMetaData interpreter;
+  WrapperStubs wrappers{*this};
+  std::atomic_flag running = ATOMIC_FLAG_INIT;
 
   BinaryEngineImpl(ArchType arch, FileType os, EventConfig cfg,
                    BinaryEngine *engine);

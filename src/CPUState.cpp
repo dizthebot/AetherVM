@@ -10,6 +10,22 @@ namespace aether {
 
 thread_local CPUState CPU;
 
+ScopedCPUContext::ScopedCPUContext(BinaryEngineImpl &owner) : saved(CPU) {
+  if (CPU.runtime == &owner)
+    return;
+  if (CPU.runtime)
+    CPU = CPUState{};
+  CPU.runtime = &owner;
+  if (!CPU.initContext(0))
+    abort();
+}
+
+ScopedCPUContext::~ScopedCPUContext() {
+  if (CPU.runtime != saved.runtime)
+    CPU.freeContext();
+  CPU = saved;
+}
+
 CPUState::CPUState() {
   std::memset(&aarch64, 0, std::max(sizeof(aarch64), sizeof(x86)));
   if (!stack_bounds(hostStackBottom, hostStackTop)) {
